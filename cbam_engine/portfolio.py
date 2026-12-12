@@ -129,10 +129,20 @@ def sector_table(results: List[BorrowerResult], a: Assumptions) -> pd.DataFrame:
     return g.sort_values("ecl_delta_2034", ascending=False)
 
 
-def scenario_comparison(borrowers: List[Borrower], base: Assumptions) -> pd.DataFrame:
+def scenario_comparison(borrowers: List[Borrower], base: Assumptions,
+                        price_paths: Dict[str, Dict[int, float]] | None = None) -> pd.DataFrame:
+    """Compare Low / Base / High. `price_paths` overrides the presets for this call.
+
+    A price path set on `base` is not copied onto the other scenarios. Pass
+    `price_paths` keyed by scenario code when the session has edited paths.
+    """
     rows = []
+    raw = {k: v for k, v in base.to_dict().items() if k != "price_path_override"}
     for code in PRICE_SCENARIOS:
-        a = Assumptions(**{**base.to_dict(), "price_scenario": code})
+        kwargs = {**raw, "price_scenario": code}
+        if price_paths and code in price_paths:
+            kwargs["price_path_override"] = {int(y): float(v) for y, v in price_paths[code].items()}
+        a = Assumptions(**kwargs)
         res = run_portfolio(borrowers, a)
         k = portfolio_kpis(res, a)
         rows.append({"scenario": PRICE_SCENARIOS[code].name, **k})

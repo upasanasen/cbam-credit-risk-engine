@@ -28,26 +28,110 @@ carbon-adjusted credit decision", 2026).
 from __future__ import annotations
 
 from dataclasses import dataclass, asdict, field
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 
-from .reference import PRODUCTS, PRICE_SCENARIOS, phase_in
+from .reference import (PRODUCTS, PRICE_SCENARIOS, phase_in, DE_MINIMIS_TONNES,
+                        de_minimis_eligible)
 
 # ---------------------------------------------------------------------------
-# Default values (tCO2e per tonne, before mark-up). Only values verified against
-# a public source are listed; otherwise the engine falls back to the route
-# intensity x DEFAULT_FALLBACK_UPLIFT and flags the row as "estimated default".
+# Default values (tCO2e per tonne, before mark-up), from Annex I of Commission
+# Implementing Regulation (EU) 2025/2621 as replaced by Implementing Regulation
+# (EU) 2026/1740. The CSV is the Commission's informational workbook, version 2
+# dated 6 August 2026, which states that the legally binding figures are those
+# in the regulation. Annex II (the separate indirect-emission factor table) and
+# Annex III (electricity) are not in that workbook and are not loaded.
+# Mark-ups are applied by default_markup(); the 2026/1740 annex no longer prints
+# pre-computed mark-up columns (recital 10).
 # ---------------------------------------------------------------------------
-DEFAULT_VALUES: Dict[Tuple[str, str], Dict] = {
-    ("steel", "IN"): {"value": 4.270, "cn": "7207 12 10", "label": "Semi-finished steel slab, India"},
-    ("aluminium", "AE"): {"value": 1.870, "cn": "7601", "label": "Unwrought aluminium, UAE"},
-    ("urea", "EG"): {"value": 1.390, "cn": "3102 10 19", "label": "Urea, Egypt"},
-    ("cement", "TR"): {"value": 1.440, "cn": "2523", "label": "Cement, Turkey (reported as 'other countries' value)"},
-}
-DEFAULT_SOURCE = ("Commission default values as reported by cbamguide.com/compliance/default-values "
-                  "(accessed Oct 2026). Verify against the official annex before use.")
+DEFAULT_AS_OF = "2026-08-06"
+DEFAULT_SOURCE = (
+    "Annex I to Commission Implementing Regulation (EU) 2025/2621 "
+    "(OJ L, 31.12.2025, ELI http://data.europa.eu/eli/reg_impl/2025/2621/oj), "
+    "as replaced by Commission Implementing Regulation (EU) 2026/1740 of 20 July 2026 "
+    "(OJ L, 31.7.2026, ELI http://data.europa.eu/eli/reg_impl/2026/1740/oj). "
+    "Transcribed from the European Commission informational workbook "
+    "'Default values definitive period', version 2 (6 August 2026), which is not "
+    "itself legally binding. Column used: total emissions, before mark-up. "
+    "India CN 7207 12 10, Egypt CN 3102 10 19 and Albania CN 2523 29 00 were "
+    "checked against the consolidated EUR-Lex text of 2025/2621."
+)
 DEFAULT_FALLBACK_UPLIFT = 1.50   # analyst assumption when no published default is loaded
+_OTHER_ISO = "OTHER"
+
+# CN code used when a shipment or borrower does not name one. Chosen as the
+# headline good for that engine product, not as a stand-in for every CN code
+# in the sector. The full Annex I table is still loaded for an explicit cn_code.
+_REPRESENTATIVE_CN = {
+    ("steel", "*"): "7207 12 10",          # semi-finished non-alloy steel; India total 4.270, route (C)
+    ("cement", "clinker"): "2523 10 00 90",  # grey clinker (TARIC split by IR 2026/1740)
+    ("cement", "*"): "2523 29 00",         # grey Portland cement
+    ("aluminium", "*"): "7601",            # unwrought aluminium
+    ("ammonia", "*"): "2814 10 00",        # anhydrous ammonia
+    ("urea", "*"): "3102 10 19",           # urea, the Egypt 1.390 total
+    ("hydrogen", "*"): "2804 10 00",
+}
+
+
+def representative_cn(product: str, route: str) -> Optional[str]:
+    return _REPRESENTATIVE_CN.get((product, route), _REPRESENTATIVE_CN.get((product, "*")))
+
+
+def _cn_key(code: str) -> str:
+    return "".join(str(code).split())
+
+
+@dataclass(frozen=True)
+class PublishedDefault:
+    country_iso2: str
+    country_name: str
+    cn_code: str
+    description: str
+    total: float
+    route_indicator: str
+
+
+_PUBLISHED: Dict[Tuple[str, str], PublishedDefault] = {}
+_PUBLISHED_LOADED = False
+
+
+def _defaults_csv() -> Path:
+    return Path(__file__).resolve().parent / "data" / "commission_default_values.csv"
+
+
+def load_published_defaults() -> Dict[Tuple[str, str], PublishedDefault]:
+    """Load the versioned Annex I table. Keyed by (ISO2, CN digits)."""
+    global _PUBLISHED_LOADED
+    if _PUBLISHED_LOADED:
+        return _PUBLISHED
+    df = pd.read_csv(_defaults_csv(), dtype={"country_iso2": str, "cn_code": str})
+    for rec in df.itertuples(index=False):
+        total = rec.total_tco2e
+        if pd.isna(total):
+            continue
+        route = "" if pd.isna(rec.route_indicator) else str(rec.route_indicator)
+        item = PublishedDefault(
+            country_iso2=str(rec.country_iso2),
+            country_name=str(rec.country_name),
+            cn_code=str(rec.cn_code),
+            description=str(rec.description),
+            total=float(total),
+            route_indicator=route,
+        )
+        _PUBLISHED[(item.country_iso2, _cn_key(item.cn_code))] = item
+    _PUBLISHED_LOADED = True
+    return _PUBLISHED
+
+
+def published_default_count() -> int:
+    return len(load_published_defaults())
+
+
+def lookup_published(country: str, cn_code: str) -> Optional[PublishedDefault]:
+    table = load_published_defaults()
+    return table.get((str(country).upper(), _cn_key(cn_code)))
 
 
 def default_markup(product: str, year: int) -> float:
@@ -62,16 +146,37 @@ def default_markup(product: str, year: int) -> float:
     return 0.30
 
 
-def default_value(product: str, country: str, route: str) -> Tuple[float, str]:
-    """Return (default value before mark-up, provenance)."""
-    rec = DEFAULT_VALUES.get((product, country))
-    if rec:
-        return rec["value"], f"published: {rec['label']} (CN {rec['cn']})"
+def default_value(product: str, country: str, route: str,
+                  cn_code: Optional[str] = None) -> Tuple[float, str]:
+    """Return (default value before mark-up, provenance).
+
+    Uses the Annex I total for `cn_code`, or the representative CN for the
+    product and route. A blank or missing country cell falls through to
+    'Other countries and territories', as Annex I requires. Anything still
+    unresolved stays an estimated route-intensity uplift.
+    """
+    cn = cn_code or representative_cn(product, route)
+    if cn:
+        rec = lookup_published(country, cn)
+        if rec is not None:
+            return rec.total, (
+                f"published: {rec.country_name}, CN {rec.cn_code} "
+                f"({rec.description}; route {rec.route_indicator or 'n/a'})"
+            )
+        other = lookup_published(_OTHER_ISO, cn)
+        if other is not None:
+            return other.total, (
+                f"published: Other countries and territories, CN {other.cn_code} "
+                f"({other.description}); {country} has no Annex I value for this CN"
+            )
     p = PRODUCTS[product]
     est = p.routes[route].direct_intensity
     if p.indirect_in_scope:
         est += p.routes[route].indirect_intensity
-    return est * DEFAULT_FALLBACK_UPLIFT, f"estimated: route intensity x {DEFAULT_FALLBACK_UPLIFT}"
+    why = "no Annex I total for this product"
+    if product == "electricity":
+        why = "Annex III electricity factors are not embedded; 0 is not a Commission default"
+    return est * DEFAULT_FALLBACK_UPLIFT, f"estimated: {why}; route intensity x {DEFAULT_FALLBACK_UPLIFT}"
 
 
 # Share of the CBAM cost that flows back to the exporter as rebate / set-off,
@@ -119,6 +224,7 @@ class Shipment:
     tenor_days: int = 90
     lc_requires_emissions_doc: bool = False
     domestic_carbon_price_paid: float = 0.0       # EUR/tCO2 with proof of payment
+    cn_code: Optional[str] = None                 # Annex I CN / TARIC; representative CN if omitted
 
     def validate(self) -> List[str]:
         e = []
@@ -134,6 +240,11 @@ class Shipment:
             e.append(f"{self.shipment_id}: verification_status must be one of {VERIFICATION_STATES}")
         if self.tonnes <= 0 or self.invoice_value_eur <= 0:
             e.append(f"{self.shipment_id}: tonnes and invoice value must be positive")
+        if self.product == "electricity" and self.declared_intensity is None:
+            e.append(
+                f"{self.shipment_id}: electricity requires declared_intensity in tCO2e/MWh "
+                "(Annex III factors are not embedded)"
+            )
         return e
 
 
@@ -147,6 +258,8 @@ class TFAssumptions:
     material_dilution_pct: float = 0.05         # flag if dilution > 5 percent of invoice
     default_gap_flag: float = 0.25              # flag if default exceeds declared by >25 percent
     clause_share: Dict[str, float] = field(default_factory=lambda: dict(CLAUSE_EXPORTER_SHARE))
+    price_path: Optional[Dict[int, float]] = None   # session override of the preset, EUR/t by year
+    apply_de_minimis: bool = False              # Reg. (EU) 2025/2083 Art. 2a; off by default
 
 
 @dataclass
@@ -205,16 +318,26 @@ def _exposure(intensity: float, benchmark_free: float, price: float, tonnes: flo
     return chargeable * (1 - credit) * price * tonnes
 
 
-def assess_shipment(s: Shipment, a: TFAssumptions) -> ShipmentResult:
+def _certificate_price(a: TFAssumptions, year: int) -> float:
+    preset = PRICE_SCENARIOS[a.price_scenario].path
+    if a.price_path:
+        if year in a.price_path:
+            return float(a.price_path[year])
+        return float(a.price_path.get(2034, preset.get(2034, 0.0)))
+    return float(preset.get(year, preset[2034]))
+
+
+def assess_shipment(s: Shipment, a: TFAssumptions,
+                    annual_eligible_tonnes: Optional[float] = None) -> ShipmentResult:
     p = PRODUCTS[s.product]
     year = s.import_year
-    price = PRICE_SCENARIOS[a.price_scenario].path.get(year, PRICE_SCENARIOS[a.price_scenario].path[2034])
+    price = _certificate_price(a, year)
     cf = phase_in(year)
     free = p.benchmark_tco2_per_t * (1 - cf)
 
     route_i = p.routes[s.route].direct_intensity + (p.routes[s.route].indirect_intensity
                                                     if p.indirect_in_scope else 0.0)
-    dv, prov = default_value(s.product, s.country, s.route)
+    dv, prov = default_value(s.product, s.country, s.route, s.cn_code)
     mu = default_markup(s.product, year)
     dv_mu = dv * (1 + mu)
 
@@ -237,11 +360,23 @@ def assess_shipment(s: Shipment, a: TFAssumptions) -> ShipmentResult:
     exp_stress = _exposure(max(used, dv_mu), free, stress_price, s.tonnes, 0.0)
 
     share = a.clause_share.get(s.contract_clause, 1.0)
-    # eligibility haircut: higher of calculated or default-value exposure, plus buffer
-    elig_basis = max(exp_used, exp_default if s.verification_status != "verified" else exp_used)
-    dilution = elig_basis * share * (1 + a.eligibility_buffer)
-    dilution = min(dilution, s.invoice_value_eur)
-    eligible = s.invoice_value_eur - dilution
+    mass = s.tonnes if annual_eligible_tonnes is None else annual_eligible_tonnes
+    exempt = (a.apply_de_minimis and de_minimis_eligible(s.product) and mass <= DE_MINIMIS_TONNES)
+    if exempt:
+        exp_used = exp_default = exp_stress = exp_if_verified = 0.0
+        elig_basis = 0.0
+        dilution = 0.0
+        eligible = s.invoice_value_eur
+        flags.append(
+            f"De minimis: eligible mass {mass:.1f} t does not exceed {DE_MINIMIS_TONNES:.0f} t "
+            "(Reg. (EU) 2025/2083 Art. 2a; not applied to hydrogen or electricity)"
+        )
+    else:
+        # eligibility haircut: higher of calculated or default-value exposure, plus buffer
+        elig_basis = max(exp_used, exp_default if s.verification_status != "verified" else exp_used)
+        dilution = elig_basis * share * (1 + a.eligibility_buffer)
+        dilution = min(dilution, s.invoice_value_eur)
+        eligible = s.invoice_value_eur - dilution
 
     exporter_side = s.instrument in ("receivables_discounting", "scf_supplier", "pre_export", "letter_of_credit")
     bb_plain = s.advance_rate * s.invoice_value_eur if exporter_side else 0.0
@@ -296,7 +431,7 @@ def dataframe_to_shipments(df: pd.DataFrame) -> Tuple[List[Shipment], List[str]]
     for _, row in df.iterrows():
         kw = {k: v for k, v in row.items() if k in valid and not pd.isna(v)}
         for k in ("shipment_id", "borrower_id", "counterparty", "instrument", "product", "route",
-                  "country", "verification_status", "contract_clause"):
+                  "country", "verification_status", "contract_clause", "cn_code"):
             if k in kw:
                 kw[k] = str(kw[k])
         if "lc_requires_emissions_doc" in kw:
@@ -317,7 +452,27 @@ def dataframe_to_shipments(df: pd.DataFrame) -> Tuple[List[Shipment], List[str]]
 
 
 def run_shipments(shipments: List[Shipment], a: TFAssumptions) -> List[ShipmentResult]:
-    return [assess_shipment(s, a) for s in shipments]
+    """Assess each shipment. With de minimis on, eligible mass is summed by
+    counterparty and import year, which is the ledger's proxy for one importer.
+    """
+    masses: Dict[Tuple[str, int], float] = {}
+    if a.apply_de_minimis:
+        for s in shipments:
+            if de_minimis_eligible(s.product):
+                key = (s.counterparty, s.import_year)
+                masses[key] = masses.get(key, 0.0) + s.tonnes
+    out: List[ShipmentResult] = []
+    for s in shipments:
+        annual = None
+        if a.apply_de_minimis and de_minimis_eligible(s.product):
+            annual = masses.get((s.counterparty, s.import_year), s.tonnes)
+        out.append(assess_shipment(s, a, annual_eligible_tonnes=annual))
+    return out
+
+
+def shipments_template_csv() -> str:
+    cols = list(Shipment.__dataclass_fields__)
+    return pd.DataFrame(columns=cols).to_csv(index=False)
 
 
 def shipments_table(results: List[ShipmentResult]) -> pd.DataFrame:

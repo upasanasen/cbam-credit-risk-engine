@@ -15,10 +15,10 @@ Regulatory anchors
 * Free allocation benchmarks: Implementing Regulation (EU) 2021/447 (2021-2025
   period). Benchmarks for 2026-2030 are updated by the Commission; the 2021-2025
   values are used here as the default proxy and are flagged as such.
-* Indirect (electricity) emissions count towards the CBAM obligation only for
-  cement, fertilisers and electricity during the definitive period as currently
-  legislated; iron & steel, aluminium and hydrogen are assessed on direct
-  emissions only (Annex II of the Regulation).
+* Indirect emissions count towards the CBAM obligation only for cement and
+  fertilisers. Iron and steel, aluminium, hydrogen and electricity are assessed
+  on direct emissions only (Annex II of Regulation (EU) 2023/956; electricity
+  was added to that annex by Regulation (EU) 2025/2083).
 """
 from __future__ import annotations
 
@@ -248,7 +248,43 @@ _add(Product(
     },
 ))
 
+_add(Product(
+    code="electricity",
+    sector="Electricity",
+    name="Electrical energy",
+    unit="MWh",
+    benchmark_tco2_per_t=0.0,
+    benchmark_source=("IR (EU) 2025/2620 Art. 1(2): the free-allocation adjustment for electrical "
+                      "energy (CN 2716 00 00) is zero, because Directive 2003/87/EC Art. 10a makes "
+                      "no free allocation for electricity production"),
+    indirect_in_scope=False,
+    routes={
+        "grid": Route(
+            "grid", "Imported electricity (factor supplied by the user)",
+            0.0, 0.0,
+            "Placeholder only. Embedded emissions are tCO2e per MWh (Reg. (EU) 2023/956 Art. 6(2) "
+            "and Annex IV point 4.2). Country factors are in Annex III of IR (EU) 2025/2621 and are "
+            "not copied into this engine; set direct_intensity_override. A zero here is not a "
+            "Commission default.",
+            "none",
+        ),
+    },
+))
+
 SECTORS = sorted({p.sector for p in PRODUCTS.values()})
+
+# Regulation (EU) 2025/2083 Art. 2a and Annex VII point 1: 50 tonnes net mass per
+# importer per calendar year, cumulatively across iron and steel, aluminium,
+# fertilisers and cement. Art. 2a(4): the exemption does not apply to electricity
+# or hydrogen. The threshold is "does not cumulatively exceed", so 50 tonnes is
+# still exempt.
+DE_MINIMIS_TONNES = 50.0
+DE_MINIMIS_PRODUCTS = frozenset({"steel", "cement", "aluminium", "ammonia", "urea"})
+
+
+def de_minimis_eligible(product: str) -> bool:
+    """True when the 50-tonne exemption can apply to this product."""
+    return product in DE_MINIMIS_PRODUCTS
 
 
 # ---------------------------------------------------------------------------

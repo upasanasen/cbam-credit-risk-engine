@@ -8,7 +8,7 @@ from .trade_finance import (Shipment, TFAssumptions, assess_shipment, load_shipm
 from .portfolio import (load_loanbook, run_portfolio, results_table, year_table,
                         portfolio_kpis, sector_table, scenario_comparison, template_csv)
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = [
     "Borrower", "Assumptions", "cost_path", "year_cost", "cost_summary",
     "assess_borrower", "BorrowerResult", "evaluate_lever", "evaluate_all_levers",

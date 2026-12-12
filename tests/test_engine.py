@@ -1,4 +1,4 @@
-import math
+from pathlib import Path
 
 import pytest
 
@@ -6,6 +6,8 @@ from cbam_engine import (Assumptions, Borrower, assess_borrower, cost_path, year
                          evaluate_all_levers, load_loanbook, run_portfolio, portfolio_kpis,
                          scenario_comparison)
 from cbam_engine.reference import phase_in, PHASE_IN, PRODUCTS, PRICE_SCENARIOS
+
+LOANBOOK = Path(__file__).resolve().parents[1] / "sample_data" / "loanbook_sample.csv"
 
 
 def make(**kw) -> Borrower:
@@ -113,7 +115,7 @@ def test_levers_reduce_pd_and_size_loan():
 
 
 def test_sample_loanbook_loads_and_runs():
-    bs, errs = load_loanbook("sample_data/loanbook_sample.csv")
+    bs, errs = load_loanbook(LOANBOOK)
     assert not errs
     assert len(bs) == 17
     a = Assumptions()
@@ -124,6 +126,12 @@ def test_sample_loanbook_loads_and_runs():
     sc = scenario_comparison(bs, a)
     assert list(sc.scenario) == ["Low", "Base", "High"]
     assert sc.ecl_12m_delta_2034.is_monotonic_increasing
+
+
+def test_sample_loanbook_independent_of_cwd(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    bs, errs = load_loanbook(LOANBOOK)
+    assert not errs and len(bs) == 17
 
 
 def test_validation_rejects_bad_rows():

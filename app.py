@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 from dataclasses import replace
+from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
@@ -17,7 +18,8 @@ from cbam_engine import (Assumptions, Borrower, load_loanbook, run_portfolio, re
                          template_csv, evaluate_all_levers, assess_borrower, climate_multiplier,
                          Shipment, TFAssumptions, load_shipments, run_shipments, shipments_table,
                          tf_kpis)
-from cbam_engine.trade_finance import CLAUSE_EXPORTER_SHARE, CLAUSE_LABELS, DEFAULT_SOURCE
+from cbam_engine.trade_finance import (CLAUSE_EXPORTER_SHARE, CLAUSE_LABELS, DEFAULT_AS_OF,
+                                       DEFAULT_SOURCE, published_default_count, shipments_template_csv)
 from cbam_engine.portfolio import dataframe_to_borrowers
 from cbam_engine.reference import (PRODUCTS, PRICE_SCENARIOS, PHASE_IN, HORIZON_YEARS,
                                    levers_for)
@@ -25,6 +27,30 @@ from cbam_engine.reference import (PRODUCTS, PRICE_SCENARIOS, PHASE_IN, HORIZON_
 st.set_page_config(page_title="CBAM Credit Risk Engine", page_icon="⚖️", layout="wide")
 
 PALETTE = ["#1f4e79", "#c0504d", "#9bbb59", "#8064a2", "#f79646", "#4bacc6"]
+_ROOT = Path(__file__).resolve().parent
+_SAMPLE_LOANBOOK = _ROOT / "sample_data" / "loanbook_sample.csv"
+_SAMPLE_SHIPMENTS = _ROOT / "sample_data" / "shipments_sample.csv"
+
+
+def _preset_price_frame() -> pd.DataFrame:
+    frame = pd.DataFrame({code: scen.path for code, scen in PRICE_SCENARIOS.items()})
+    frame.index.name = "year"
+    return frame.reset_index()
+
+
+def _paths_from_frame(frame: pd.DataFrame) -> dict:
+    preset = _preset_price_frame()
+    paths = {}
+    for code in PRICE_SCENARIOS:
+        series = {}
+        for _, row in frame.iterrows():
+            year = int(row["year"])
+            raw = row[code]
+            if pd.isna(raw):
+                raw = preset.loc[preset.year == year, code].iloc[0]
+            series[year] = float(raw)
+        paths[code] = series
+    return paths
 
 
 def eur(x: float, unit: str = "m") -> str:
@@ -53,7 +79,7 @@ if src.startswith("Upload"):
         df_in = pd.read_excel(up)
     borrowers, errors = dataframe_to_borrowers(df_in)
 else:
-    borrowers, errors = load_loanbook("sample_data/loanbook_sample.csv")
+    borrowers, errors = load_loanbook(_SAMPLE_LOANBOOK)
 
 for e in errors:
     st.sidebar.warning(e)
@@ -65,6 +91,48 @@ st.sidebar.subheader("Scenario")
 scen = st.sidebar.selectbox("EUA / certificate price path", list(PRICE_SCENARIOS),
                             index=1, format_func=lambda k: PRICE_SCENARIOS[k].name)
 st.sidebar.caption(PRICE_SCENARIOS[scen].description)
+with st.sidebar.expander("Edit certificate price path (EUR/t)"):
+    st.caption("Presets stay the defaults. Edit the table, then click Apply. "
+               "A CSV with columns year, low, base, high replaces the table.")
+    if "price_nonce" not in st.session_state:
+        st.session_state.price_nonce = 0
+    if "price_frame" not in st.session_state:
+        st.session_state.price_frame = _preset_price_frame()
+    up_price = st.file_uploader("Price path CSV", type=["csv"], key="price_csv")
+    if up_price is not None:
+        token = (up_price.name, getattr(up_price, "size", None))
+        if st.session_state.get("_price_token") != token:
+            loaded = pd.read_csv(up_price)
+            missing = [c for c in ("year", "low", "base", "high") if c not in loaded.columns]
+            if missing:
+                st.warning("Price CSV needs columns year, low, base, high.")
+            else:
+                st.session_state.price_frame = loaded[["year", "low", "base", "high"]].copy()
+                st.session_state._price_token = token
+                st.session_state.price_nonce += 1
+                st.rerun()
+    with st.form("price_path_form"):
+        edited_prices = st.data_editor(
+            st.session_state.price_frame, hide_index=True, num_rows="fixed",
+            key=f"price_editor_{st.session_state.price_nonce}",
+        )
+        apply_prices = st.form_submit_button("Apply price path")
+    if apply_prices:
+        st.session_state.price_frame = edited_prices.copy()
+        st.rerun()
+    if st.button("Reset prices to presets"):
+        st.session_state.price_frame = _preset_price_frame()
+        st.session_state._price_token = None
+        st.session_state.price_nonce += 1
+        st.rerun()
+price_paths = _paths_from_frame(st.session_state.price_frame)
+de_minimis = st.sidebar.checkbox(
+    "50-tonne de minimis (Reg. (EU) 2025/2083)",
+    value=False,
+    help="Off by default, so the sample book is unchanged. Screens out an exposure at or below "
+         "50 tonnes a year of steel, cement, aluminium or fertiliser. Does not apply to hydrogen "
+         "or electricity. On a shipment ledger, eligible mass is summed by counterparty and year.",
+)
 pass_through = st.sidebar.slider("Default pass-through to EU buyer", 0.0, 1.0, 0.30, 0.05,
                                  help="Share of the certificate cost recovered through price. "
                                       "Borrower-level overrides in the file take precedence.")
@@ -80,7 +148,8 @@ with st.sidebar.expander("Credit model parameters"):
 
 A = Assumptions(price_scenario=scen, default_pass_through=pass_through, demand_elasticity=elasticity,
                 pd_elasticity=pd_el, lgd_sensitivity=lgd_s, icr_floor=icr_floor,
-                sicr_pd_ratio=sicr_ratio, discount_rate=disc, risk_weight_pct=rw)
+                sicr_pd_ratio=sicr_ratio, discount_rate=disc, risk_weight_pct=rw,
+                price_path_override=price_paths[scen], apply_de_minimis=de_minimis)
 
 results = run_portfolio(borrowers, A)
 tbl = results_table(results)
@@ -168,10 +237,11 @@ with tab_b:
 
     st.markdown(f"**{b.name}** · {b.country} · {prod.sector} · route: "
                 f"{prod.routes[b.route].name}")
+    intensity_unit = "tCO2e/MWh" if b.product == "electricity" else "tCO2/t"
     with st.expander("Override borrower inputs for this view"):
         c = st.columns(4)
-        di = c[0].number_input("Direct intensity tCO2/t", 0.0, 25.0, float(b.direct_intensity), 0.05)
-        ii = c[1].number_input("Indirect intensity tCO2/t", 0.0, 25.0, float(b.indirect_intensity), 0.05)
+        di = c[0].number_input(f"Direct intensity {intensity_unit}", 0.0, 25.0, float(b.direct_intensity), 0.05)
+        ii = c[1].number_input(f"Indirect intensity {intensity_unit}", 0.0, 25.0, float(b.indirect_intensity), 0.05)
         pt = c[2].slider("Pass-through", 0.0, 1.0,
                          float(b.pass_through_rate if b.pass_through_rate is not None else pass_through), 0.05)
         dcp = c[3].number_input("Domestic carbon price EUR/t", 0.0, 200.0, float(b.domestic_carbon_price), 1.0)
@@ -182,7 +252,7 @@ with tab_b:
     scope_note = ("direct + indirect emissions in scope" if (A.include_indirect and prod.indirect_in_scope)
                   else "direct emissions only in scope (Annex II)")
     c = st.columns(5)
-    c[0].metric("Embedded intensity", f"{r.costs[0].embedded_intensity:.2f} tCO2/t", scope_note)
+    c[0].metric("Embedded intensity", f"{r.costs[0].embedded_intensity:.2f} {intensity_unit}", scope_note)
     c[1].metric("EU benchmark", f"{prod.benchmark_tco2_per_t:.3f} tCO2/t")
     c34 = r.credit[-1]
     c[2].metric("Borne cost 2034", eur(c34.borne_cost), f"{c34.borne_cost/b.ebitda_eur:.0%} of EBITDA")
@@ -272,11 +342,10 @@ with tab_tf:
     tf_src = st.radio("Shipment ledger", ["Sample ledger (12 shipments)", "Upload CSV"], horizontal=True)
     if tf_src.startswith("Upload"):
         tf_up = st.file_uploader("Shipment ledger CSV", type=["csv"], key="tf_up")
-        tmpl = pd.DataFrame(columns=list(Shipment.__dataclass_fields__)).to_csv(index=False)
-        st.download_button("Download shipment template", tmpl, "shipments_template.csv")
+        st.download_button("Download shipment template", shipments_template_csv(), "shipments_template.csv")
         shipments, tf_errs = (load_shipments(tf_up) if tf_up else ([], []))
     else:
-        shipments, tf_errs = load_shipments("sample_data/shipments_sample.csv")
+        shipments, tf_errs = load_shipments(_SAMPLE_SHIPMENTS)
     for e in tf_errs:
         st.warning(e)
     if not shipments:
@@ -293,7 +362,8 @@ with tab_tf:
             shares = {k: cc[i].slider(CLAUSE_LABELS[k], 0.0, 1.0, v, 0.05, key=f"cl_{k}")
                       for i, (k, v) in enumerate(CLAUSE_EXPORTER_SHARE.items())}
         TA = TFAssumptions(price_scenario=scen, stress_price=stress, pre_verified_buffer=pv_buf,
-                           eligibility_buffer=el_buf, reserve_cover=res_cov, clause_share=shares)
+                           eligibility_buffer=el_buf, reserve_cover=res_cov, clause_share=shares,
+                           price_path=price_paths[scen], apply_de_minimis=de_minimis)
         tfr = run_shipments(shipments, TA)
         tft = shipments_table(tfr)
         TK = tf_kpis(tfr)
@@ -358,8 +428,14 @@ with tab_tf:
 - For importer facilities, hold a **funded certificate reserve** of 100-125 % of the estimated liability, built from the import date, and keep liquidity covenants above the reserve.
 - Trigger a revaluation and drawstop on: a gap between reported and verified emissions, repeated default values, loss of authorised-declarant status, or missing MRV data.
 """)
-        st.caption(f"Default values: {DEFAULT_SOURCE} Mark-ups: 10 % (2026), 20 % (2027), 30 % (2028+); "
-                   f"fertilisers 1 %. Control logic follows practitioner guidance (cbam.engineer, 2026).")
+        st.caption(
+            f"Default values as of {DEFAULT_AS_OF}: {published_default_count():,} Annex I totals. "
+            f"{DEFAULT_SOURCE} Mark-ups (applied here, not stored in the annex): 10 % (2026), 20 % (2027), "
+            f"30 % (2028+); fertilisers 1 %; electricity none. "
+            f"A country cell that is blank uses Other countries and territories. "
+            f"Anything still missing stays flagged as estimated. "
+            f"Control logic follows practitioner guidance (cbam.engineer, 2026)."
+        )
         tf_buf = io.BytesIO()
         with pd.ExcelWriter(tf_buf) as xw:
             pd.DataFrame([TK]).T.rename(columns={0: "value"}).to_excel(xw, sheet_name="tf_kpis")
@@ -369,13 +445,15 @@ with tab_tf:
 # ---------------- Scenarios -------------------------------------------------
 with tab_s:
     st.subheader("Price scenarios")
-    sc = scenario_comparison(borrowers, A)
+    st.caption("The chart uses this session's paths. Edit them in the sidebar and click Apply price path, "
+               "or upload a CSV with columns year, low, base, high. Reset restores the presets.")
+    sc = scenario_comparison(borrowers, A, price_paths=price_paths)
     c = st.columns(3)
     for i, row in sc.iterrows():
         c[i].metric(row.scenario, eur(row.ecl_12m_delta_2034),
                     f"Stage 2: {row.stage2_share:.0%} · gross cost {eur(row.gross_cbam_cost_2034)}",
                     delta_color="off")
-    pp = pd.DataFrame({k: v.path for k, v in PRICE_SCENARIOS.items()}).reset_index().rename(columns={"index": "year"})
+    pp = pd.DataFrame(price_paths).reset_index().rename(columns={"index": "year"})
     fig = px.line(pp.melt("year", var_name="scenario", value_name="EUR/t"), x="year", y="EUR/t",
                   color="scenario", color_discrete_sequence=PALETTE, markers=True,
                   title="Assumed EUA / certificate price paths")
@@ -403,6 +481,10 @@ with tab_s:
 # ---------------- Transition finance -------------------------------------
 with tab_t:
     st.subheader("Decarbonisation levers and transition-loan sizing")
+    st.caption("Avoided certificate cost stays zero until the lead time has elapsed. "
+               "The post-lever PD path does the same: baseline intensity until that year, then the new intensities. "
+               "The lender's ECL saving uses only the years inside the remaining maturity, so a lead time "
+               "that runs past maturity can show no ECL saving even when 2034 PD is lower.")
     names_t = {f"{b_.borrower_id}  {b_.name}": b_ for b_ in borrowers if b_.eu_export_tonnes > 0}
     pick_t = st.selectbox("Borrower ", list(names_t))
     bt = names_t[pick_t]
@@ -450,7 +532,9 @@ $\text{certificates}_t = \max\big(0,\; E_{\text{embedded}} - B \cdot CF_y\big)\c
 * $E_{\text{embedded}}$: direct intensity, plus indirect where Annex II puts it in scope (cement, fertilisers, electricity).
 * $B$: EU free-allocation benchmark (IR (EU) 2021/447, 2021-2025 values used as proxy).
 * $CF_y$: CBAM factor, the share of free allocation that remains: 97.5 % in 2026 falling to 0 % in 2034 (Directive 2003/87/EC Art. 10a(1a)). Charts show its complement, the phase-in share $1-CF_y$.
-* $P_y$: certificate price, equal to the previous quarter's average EUA auction price.
+* $P_y$: certificate price, equal to the previous quarter's average EUA auction price. The sidebar table edits the Low, Base and High paths for this session; presets remain the defaults.
+
+**De minimis.** An opt-in 50-tonne screen (Reg. (EU) 2025/2083 Art. 2a) is off by default. It does not apply to hydrogen or electricity. On the shipment ledger, eligible mass is summed by counterparty and year.
 * $p_{\text{dom}}$: carbon price effectively paid in the country of origin, credited under Art. 9.
 
 **2. Earnings shock.** Borne cost = gross cost × (1 − pass-through). EBITDA, ICR and leverage are restated.

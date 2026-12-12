@@ -45,6 +45,11 @@ class Borrower:
             errs.append(f"{self.borrower_id}: ead_eur must be positive")
         if self.eu_export_tonnes < 0:
             errs.append(f"{self.borrower_id}: eu_export_tonnes must be non-negative")
+        if self.product == "electricity" and self.direct_intensity_override is None:
+            errs.append(
+                f"{self.borrower_id}: electricity requires direct_intensity_override in tCO2e/MWh "
+                "(Annex III of IR (EU) 2025/2621 or verified actual emissions; not embedded here)"
+            )
         return errs
 
     @property
@@ -88,6 +93,11 @@ class Assumptions:
     horizon_end: int = 2034
     risk_weight_pct: float = 100.0            # standardised approach RW for corporates
     capital_ratio: float = 0.105              # CET1 + buffers used for capital-at-risk
+    price_path_override: Optional[Dict[int, float]] = None  # EUR/t by year; None uses the preset
+    apply_de_minimis: bool = False            # Reg. (EU) 2025/2083 Art. 2a; off by default
 
     def to_dict(self) -> Dict:
-        return asdict(self)
+        d = asdict(self)
+        path = d.get("price_path_override") or {}
+        d["price_path_override"] = ";".join(f"{y}={path[y]}" for y in sorted(path))
+        return d

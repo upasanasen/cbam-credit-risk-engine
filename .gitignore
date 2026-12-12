@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+*.egg-info/
 *.xlsx
 !sample_data/*.xlsx
 .streamlit/secrets.toml

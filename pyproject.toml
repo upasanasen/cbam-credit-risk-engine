@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cbam-credit-risk-engine"
+version = "0.3.0"
+description = "Translate EU CBAM costs into lender credit metrics"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = [
+    "streamlit>=1.35",
+    "pandas>=2.0",
+    "numpy>=1.24",
+    "plotly>=5.18",
+    "openpyxl>=3.1",
+    "jinja2>=3.1.6",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[tool.setuptools.packages.find]
+include = ["cbam_engine*"]
+
+[tool.setuptools.package-data]
+cbam_engine = ["data/*.csv"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

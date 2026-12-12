@@ -1,9 +1,13 @@
+from pathlib import Path
+
 import pytest
 
 from cbam_engine import (Assumptions, Borrower, Shipment, TFAssumptions, assess_shipment,
                          load_shipments, run_shipments, tf_kpis, climate_multiplier)
 from cbam_engine.reference import cbam_factor, phase_in
 from cbam_engine.trade_finance import default_markup, default_value
+
+SHIPMENTS = Path(__file__).resolve().parents[1] / "sample_data" / "shipments_sample.csv"
 
 
 def ship(**kw) -> Shipment:
@@ -34,8 +38,17 @@ def test_published_default_used_for_india_steel():
     v, prov = default_value("steel", "IN", "bf_bof_india")
     assert v == pytest.approx(4.270)
     assert prov.startswith("published")
-    v2, prov2 = default_value("cement", "IN", "clinker")
-    assert prov2.startswith("estimated")
+    clinker, prov_c = default_value("cement", "IN", "clinker")
+    assert clinker == pytest.approx(1.440)
+    assert "2523 10 00 90" in prov_c
+    assert prov_c.startswith("published")
+    # Türkiye's own cement cells are blank, so Annex I points at other countries.
+    turkey, prov_t = default_value("cement", "TR", "opc")
+    assert turkey == pytest.approx(1.440)
+    assert "Other countries" in prov_t
+    missing, prov_m = default_value("steel", "IN", "bf_bof_india", cn_code="9999 99 99")
+    assert prov_m.startswith("estimated")
+    assert missing > 0
 
 
 def test_unverified_uses_default_with_markup():
@@ -85,8 +98,14 @@ def test_stress_at_least_base():
     assert r.exposure_stress >= r.exposure_declared
 
 
+def test_sample_ledger_independent_of_cwd(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    sh, errs = load_shipments(SHIPMENTS)
+    assert not errs and len(sh) == 12
+
+
 def test_sample_ledger_runs():
-    sh, errs = load_shipments("sample_data/shipments_sample.csv")
+    sh, errs = load_shipments(SHIPMENTS)
     assert not errs and len(sh) == 12
     k = tf_kpis(run_shipments(sh, TFAssumptions()))
     assert k["borrowing_base_carbon"] < k["borrowing_base_plain"]

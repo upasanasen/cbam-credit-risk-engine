@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Dict, List
 
 from .models import Borrower, Assumptions
-from .reference import PRODUCTS, PRICE_SCENARIOS, phase_in
+from .reference import PRODUCTS, PRICE_SCENARIOS, phase_in, DE_MINIMIS_TONNES, de_minimis_eligible
 
 
 @dataclass
@@ -48,10 +48,17 @@ def embedded_intensity(b: Borrower, a: Assumptions) -> float:
     return e
 
 
+def certificate_price(a: Assumptions, year: int) -> float:
+    """EUR/t certificate price: session override if set, otherwise the named preset."""
+    if a.price_path_override:
+        return float(a.price_path_override.get(year, 0.0))
+    return float(PRICE_SCENARIOS[a.price_scenario].path.get(year, 0.0))
+
+
 def year_cost(b: Borrower, a: Assumptions, year: int) -> YearCost:
     p = PRODUCTS[b.product]
     cf = phase_in(year)
-    price = PRICE_SCENARIOS[a.price_scenario].path.get(year, 0.0)
+    price = certificate_price(a, year)
     e = embedded_intensity(b, a)
     free = p.benchmark_tco2_per_t * (1.0 - cf)
     chargeable = max(0.0, e - free)
@@ -63,7 +70,11 @@ def year_cost(b: Borrower, a: Assumptions, year: int) -> YearCost:
     pass_through = min(max(pass_through, 0.0), 1.0)
 
     # optional demand response: higher delivered price in EU reduces volumes
+    # De minimis (Reg. (EU) 2025/2083 Art. 2a) is an opt-in screen. It zeroes the
+    # quantity, not the unit intensity, and it never applies to hydrogen or electricity.
     tonnes = b.eu_export_tonnes
+    if a.apply_de_minimis and de_minimis_eligible(b.product) and b.eu_export_tonnes <= DE_MINIMIS_TONNES:
+        tonnes = 0.0
     if a.demand_elasticity > 0 and b.revenue_eur > 0 and tonnes > 0:
         unit_price = b.revenue_eur / max(tonnes, 1e-9)
         price_uplift_pct = (cost_per_t * pass_through) / unit_price * 100.0

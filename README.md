@@ -1,4 +1,4 @@
-# CBAM Credit Risk Engine
+# PIGOU — Pricing Imports, GHG Obligations & Underwriting Engine
 
 [![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://cbam-credit-risk-engine.streamlit.app/)
 

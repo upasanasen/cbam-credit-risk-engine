@@ -24,7 +24,7 @@ from cbam_engine.portfolio import dataframe_to_borrowers
 from cbam_engine.reference import (PRODUCTS, PRICE_SCENARIOS, PHASE_IN, HORIZON_YEARS,
                                    levers_for)
 
-st.set_page_config(page_title="CBAM Credit Risk Engine", page_icon="⚖️", layout="wide")
+st.set_page_config(page_title="PIGOU — Pricing Imports, GHG Obligations & Underwriting Engine", page_icon="⚖️", layout="wide")
 
 PALETTE = ["#1f4e79", "#c0504d", "#9bbb59", "#8064a2", "#f79646", "#4bacc6"]
 _ROOT = Path(__file__).resolve().parent
@@ -62,7 +62,7 @@ def eur(x: float, unit: str = "m") -> str:
 # ---------------------------------------------------------------------------
 # Sidebar: data and assumptions
 # ---------------------------------------------------------------------------
-st.sidebar.title("CBAM Credit Risk Engine")
+st.sidebar.title("PIGOU — Pricing Imports, GHG Obligations & Underwriting Engine")
 st.sidebar.caption("Carbon border costs translated into PD, LGD, ECL and transition-loan sizing "
                    "for lenders to non-EU exporters.")
 
